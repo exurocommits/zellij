@@ -1,13 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::LinkAnchor;
 
 const TERMINATOR: &str = "\u{1b}\\";
+const DEFAULT_MAX_LINKS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct LinkHandler {
     links: HashMap<u16, Link>,
+    osc8_to_index: HashMap<(Option<String>, String), u16>,
+    auto_url_to_index: HashMap<String, u16>,
+    insertion_order: VecDeque<u16>,
     link_index: u16,
+    max_links: usize,
 }
 #[derive(Debug, Clone)]
 pub struct Link {
@@ -17,10 +22,47 @@ pub struct Link {
 
 impl LinkHandler {
     pub fn new() -> Self {
+        Self::with_max_links(DEFAULT_MAX_LINKS)
+    }
+
+    pub fn with_max_links(max_links: usize) -> Self {
+        // Cap strictly below u16::MAX so allocating a fresh slot always finds an unused index.
+        let clamped = max_links.clamp(1, (u16::MAX as usize) - 1);
         Self {
             links: HashMap::new(),
+            osc8_to_index: HashMap::new(),
+            auto_url_to_index: HashMap::new(),
+            insertion_order: VecDeque::new(),
             link_index: 0,
+            max_links: clamped,
         }
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.links.len() >= self.max_links {
+            let Some(oldest_index) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.links.remove(&oldest_index) {
+                if self.auto_url_to_index.get(&removed.uri) == Some(&oldest_index) {
+                    self.auto_url_to_index.remove(&removed.uri);
+                }
+                let osc8_key = (removed.id, removed.uri);
+                if self.osc8_to_index.get(&osc8_key) == Some(&oldest_index) {
+                    self.osc8_to_index.remove(&osc8_key);
+                }
+            }
+        }
+    }
+
+    fn allocate_index(&mut self) -> u16 {
+        self.evict_if_full();
+        let mut candidate = self.link_index;
+        while self.links.contains_key(&candidate) {
+            candidate = candidate.wrapping_add(1);
+        }
+        self.link_index = candidate.wrapping_add(1);
+        candidate
     }
 
     pub fn dispatch_osc8(&mut self, params: &[&[u8]]) -> Option<LinkAnchor> {
@@ -38,17 +80,17 @@ impl LinkHandler {
                     .split(|&b| b == b':')
                     .find(|kv| kv.starts_with(b"id="))
                     .and_then(|kv| String::from_utf8(kv[3..].to_vec()).ok());
-                if let Some(previous_index) = self.link_index.checked_sub(1) {
-                    if let Some(previous) = self.links.get(&previous_index) {
-                        if previous.id == id && previous.uri == uri {
-                            return LinkAnchor::Start(previous_index);
-                        }
+                let key = (id.clone(), uri.clone());
+                if let Some(&existing_index) = self.osc8_to_index.get(&key) {
+                    if self.links.contains_key(&existing_index) {
+                        return LinkAnchor::Start(existing_index);
                     }
                 }
-                let anchor = LinkAnchor::Start(self.link_index);
-                self.links.insert(self.link_index, Link { id, uri });
-                self.link_index += 1;
-                anchor
+                let index = self.allocate_index();
+                self.links.insert(index, Link { id, uri });
+                self.osc8_to_index.insert(key, index);
+                self.insertion_order.push_back(index);
+                LinkAnchor::Start(index)
             })
         } else {
             // there is no link, so consider it a link end
@@ -57,16 +99,22 @@ impl LinkHandler {
     }
 
     pub fn new_link_from_url(&mut self, url: String) -> LinkAnchor {
-        let anchor = LinkAnchor::Start(self.link_index);
+        if let Some(&existing_index) = self.auto_url_to_index.get(&url) {
+            if self.links.contains_key(&existing_index) {
+                return LinkAnchor::Start(existing_index);
+            }
+        }
+        let index = self.allocate_index();
+        self.auto_url_to_index.insert(url.clone(), index);
         self.links.insert(
-            self.link_index,
+            index,
             Link {
-                id: Some(self.link_index.to_string()),
+                id: Some(index.to_string()),
                 uri: url,
             },
         );
-        self.link_index += 1;
-        anchor
+        self.insertion_order.push_back(index);
+        LinkAnchor::Start(index)
     }
 
     pub fn uri(&self, link_anchor: Option<LinkAnchor>) -> Option<&str> {
@@ -90,7 +138,7 @@ impl LinkHandler {
                 });
 
                 if output.is_none() {
-                    log::warn!(
+                    log::debug!(
                         "attempted to output osc8 link start, but id: {} was not found!",
                         index
                     );
@@ -158,5 +206,36 @@ mod tests {
         let link_handler = LinkHandler::default();
         let anchor = LinkAnchor::Start(100);
         assert_eq!(link_handler.output_osc8(Some(anchor)), None);
+    }
+
+    #[test]
+    fn deduplicates_non_consecutive_osc8_and_auto_urls() {
+        let mut link_handler = LinkHandler::default();
+        let a1 = link_handler.dispatch_osc8(&[b"8", b"id=a", b"https://example.com/a"]);
+        let b1 = link_handler.dispatch_osc8(&[b"8", b"id=b", b"https://example.com/b"]);
+        let a2 = link_handler.dispatch_osc8(&[b"8", b"id=a", b"https://example.com/a"]);
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b1);
+
+        let u1 = link_handler.new_link_from_url("https://example.com/auto".to_string());
+        let u2 = link_handler.new_link_from_url("https://example.com/other".to_string());
+        let u3 = link_handler.new_link_from_url("https://example.com/auto".to_string());
+        assert_eq!(u1, u3);
+        assert_ne!(u1, u2);
+        assert_eq!(link_handler.links().len(), 4);
+    }
+
+    #[test]
+    fn wraps_past_u16_max_without_panic_and_stays_bounded() {
+        let mut link_handler = LinkHandler::with_max_links(128);
+        let mut last_anchor = None;
+        for i in 0..70_000usize {
+            last_anchor = Some(link_handler.new_link_from_url(format!("https://example.com/{i}")));
+        }
+        assert!(link_handler.links().len() <= 128);
+        assert_eq!(
+            link_handler.uri(last_anchor),
+            Some("https://example.com/69999")
+        );
     }
 }
