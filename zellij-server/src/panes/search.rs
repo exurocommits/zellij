@@ -363,10 +363,12 @@ impl SearchResult {
 
 impl Grid {
     pub fn search_down(&mut self) {
+        self.hydrate_cold_scrollback();
         self.search_scrollbuffer(SearchDirection::Down);
     }
 
     pub fn search_up(&mut self) {
+        self.hydrate_cold_scrollback();
         self.search_scrollbuffer(SearchDirection::Up);
     }
 
@@ -380,6 +382,7 @@ impl Grid {
     }
 
     pub fn set_search_string(&mut self, needle: &str) {
+        self.hydrate_cold_scrollback();
         self.search_results.needle = needle.to_string();
         self.search_viewport();
         // If the current viewport does not contain any hits,

@@ -9244,7 +9244,7 @@ fn kitty_placement_anchor_survives_scroll_buffer_front_eviction() {
         grid.add_canonical_line();
     }
     assert_eq!(
-        grid.lines_above.len(),
+        grid.total_lines_above_len(),
         scroll_buffer_size,
         "the scroll buffer must be full for this test to be meaningful"
     );
@@ -10601,7 +10601,7 @@ fn scrollback_capacity_counts_display_rows() {
     }
     feed_bytes(&mut grid, &content);
     assert_eq!(
-        grid.lines_above.len(),
+        grid.total_lines_above_len(),
         scroll_buffer_size,
         "the scroll buffer bounds display rows, not logical lines"
     );
@@ -10722,7 +10722,7 @@ fn scrollback_length_stays_exact_when_stale_rows_are_evicted() {
         more.extend_from_slice(b"x\r\n");
     }
     feed_bytes(&mut grid, &more);
-    assert_eq!(grid.lines_above.len(), scroll_buffer_size);
+    assert_eq!(grid.total_lines_above_len(), scroll_buffer_size);
     assert_eq!(
         grid.scrollback_position_and_length().1,
         scroll_buffer_size,
@@ -10732,7 +10732,10 @@ fn scrollback_length_stays_exact_when_stale_rows_are_evicted() {
 
 fn scrollback_recount(grid: &mut Grid) -> usize {
     let width = grid.width;
-    super::scrollback_display_row_count(&mut grid.lines_above, width)
+    let mut all: std::collections::VecDeque<super::Row> =
+        grid.cold_lines_above.decompress_all_readonly().into();
+    all.extend(grid.lines_above.iter().cloned());
+    super::scrollback_display_row_count(&mut all, width)
 }
 
 fn filled_scrollback(rows: usize, cols: usize, line: &[u8], line_count: usize) -> Grid {
@@ -10760,7 +10763,7 @@ fn scrollback_length_matches_a_full_recount_while_rows_wrapped_at_another_width_
     let scroll_buffer_size = *SCROLL_BUFFER_SIZE.get_or_init(|| 10_000);
     for new_columns in [7usize, 10, 23] {
         let mut grid = filled_scrollback(5, 10, b"012345678901234", scroll_buffer_size / 2 + 200);
-        assert_eq!(grid.lines_above.len(), scroll_buffer_size);
+        assert_eq!(grid.total_lines_above_len(), scroll_buffer_size);
         grid.change_size(5, new_columns);
         assert_eq!(
             grid.scrollback_position_and_length().1,
@@ -10784,7 +10787,7 @@ fn scrollback_length_matches_a_full_recount_when_long_wrapped_lines_are_evicted(
     let scroll_buffer_size = *SCROLL_BUFFER_SIZE.get_or_init(|| 10_000);
     let long_line = vec![b'z'; 95];
     let mut grid = filled_scrollback(5, 10, &long_line, scroll_buffer_size / 8);
-    assert_eq!(grid.lines_above.len(), scroll_buffer_size);
+    assert_eq!(grid.total_lines_above_len(), scroll_buffer_size);
     grid.change_size(5, 13);
     let batch = repeated_lines(&long_line, 200);
     for round in 0..6 {
