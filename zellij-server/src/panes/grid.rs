@@ -262,6 +262,7 @@ use zellij_utils::{consts::VERSION, shared::version_number};
 
 use crate::output::{CharacterChunk, HighlightSelection, OutputBuffer, SixelImageChunk};
 use crate::panes::alacritty_functions::{parse_number, xparse_color};
+use crate::panes::cold_scrollback::{ColdScrollback, COLD_CHUNK_ROWS, HOT_SCROLLBACK_ROWS};
 use crate::panes::grapheme_join;
 use crate::panes::hyperlink_tracker;
 use crate::panes::link_handler::LinkHandler;
@@ -981,6 +982,7 @@ struct CursorPulledBackByReflow {
 #[derive(Clone)]
 pub struct Grid {
     pub(crate) lines_above: VecDeque<Row>,
+    pub(crate) cold_lines_above: ColdScrollback,
     pub(crate) viewport: VecDeque<Row>,
     pub(crate) lines_below: VecDeque<Row>,
     horizontal_tabstops: BTreeSet<usize>,
@@ -1394,6 +1396,7 @@ impl Grid {
         Grid {
             scrollback_epoch: 0,
             lines_above: VecDeque::new(),
+            cold_lines_above: ColdScrollback::new(),
             viewport: VecDeque::from(vec![Row::new().canonical()]),
             lines_below: VecDeque::new(),
             horizontal_tabstops: create_horizontal_tabstops(columns),
@@ -1801,6 +1804,9 @@ impl Grid {
     }
 
     pub fn scroll_up_one_line(&mut self) -> bool {
+        if !self.cold_lines_above.is_empty() && self.lines_above.len() <= HOT_SCROLLBACK_ROWS {
+            self.hydrate_cold_scrollback();
+        }
         let mut found_something = false;
         if !self.lines_above.is_empty() && self.viewport.len() == self.height {
             self.is_scrolled = true;
@@ -1922,6 +1928,7 @@ impl Grid {
         self.output_buffer.update_all_lines();
     }
     pub fn force_change_size(&mut self, new_rows: usize, new_columns: usize) {
+        self.hydrate_cold_scrollback();
         self.resize_and_reflow(new_rows, new_columns, true);
     }
     fn apply_scrollback_display_row_delta(&mut self, delta: isize) {
@@ -1932,6 +1939,7 @@ impl Grid {
             scrollback_display_row_count(&mut self.lines_above, new_columns);
     }
     pub fn change_size(&mut self, new_rows: usize, new_columns: usize) {
+        self.hydrate_cold_scrollback();
         self.resize_and_reflow(new_rows, new_columns, false);
         self.note_change();
     }
@@ -2351,24 +2359,50 @@ impl Grid {
     pub fn serialize(&self, scrollback_lines_to_serialize: Option<usize>) -> Option<String> {
         match scrollback_lines_to_serialize {
             Some(scrollback_lines_to_serialize) => {
+                let mut combined_above: Option<Vec<Row>> = None;
+                let need_cold = !self.cold_lines_above.is_empty()
+                    && (scrollback_lines_to_serialize == 0
+                        || scrollback_lines_to_serialize > self.lines_above.len());
+                if need_cold {
+                    let mut all = self.cold_lines_above.decompress_all_readonly();
+                    all.extend(self.lines_above.iter().cloned());
+                    combined_above = Some(all);
+                }
+                let above_len = combined_above
+                    .as_ref()
+                    .map(|v| v.len())
+                    .unwrap_or(self.lines_above.len());
                 let first_index = if scrollback_lines_to_serialize == 0 {
                     0
                 } else {
-                    let first_requested_index = self
-                        .lines_above
-                        .len()
-                        .saturating_sub(scrollback_lines_to_serialize);
-                    self.lines_above
-                        .iter()
-                        .enumerate()
-                        .skip(first_requested_index)
-                        .find(|(_, row)| row.is_canonical)
-                        .map(|(index, _)| index)
-                        .unwrap_or(first_requested_index)
+                    let first_requested_index =
+                        above_len.saturating_sub(scrollback_lines_to_serialize);
+                    if let Some(ref all) = combined_above {
+                        all.iter()
+                            .enumerate()
+                            .skip(first_requested_index)
+                            .find(|(_, row)| row.is_canonical)
+                            .map(|(index, _)| index)
+                            .unwrap_or(first_requested_index)
+                    } else {
+                        self.lines_above
+                            .iter()
+                            .enumerate()
+                            .skip(first_requested_index)
+                            .find(|(_, row)| row.is_canonical)
+                            .map(|(index, _)| index)
+                            .unwrap_or(first_requested_index)
+                    }
                 };
                 let mut to_serialize = vec![];
-                for line in self.lines_above.iter().skip(first_index) {
-                    to_serialize.push(line.with_trailing_blanks().into_owned());
+                if let Some(ref all) = combined_above {
+                    for line in all.iter().skip(first_index) {
+                        to_serialize.push(line.with_trailing_blanks().into_owned());
+                    }
+                } else {
+                    for line in self.lines_above.iter().skip(first_index) {
+                        to_serialize.push(line.with_trailing_blanks().into_owned());
+                    }
                 }
                 for line in &self.viewport {
                     to_serialize.push(line.clone())
@@ -2554,7 +2588,13 @@ impl Grid {
         if !full {
             return viewport;
         }
-        let mut scrollback: String = dump_screen!(self.lines_above);
+        let mut scrollback = if self.cold_lines_above.is_empty() {
+            dump_screen!(self.lines_above)
+        } else {
+            let mut all = self.cold_lines_above.decompress_all_readonly();
+            all.extend(self.lines_above.iter().cloned());
+            dump_screen!(all)
+        };
         if !scrollback.is_empty() {
             scrollback.push('\n');
         }
@@ -2562,7 +2602,7 @@ impl Grid {
         scrollback
     }
     pub fn mark_unseen_output_start(&mut self) {
-        self.unseen_output_mark = Some((self.lines_above.len(), self.cursor.y));
+        self.unseen_output_mark = Some((self.total_lines_above_len(), self.cursor.y));
     }
     fn last_output_marker_row(&self, rows: &[&Row]) -> Option<usize> {
         rows.iter().rposition(|row| {
@@ -2610,7 +2650,13 @@ impl Grid {
         if !full {
             return viewport;
         }
-        let mut scrollback: String = dump_screen_with_ansi!(self.lines_above);
+        let mut scrollback = if self.cold_lines_above.is_empty() {
+            dump_screen_with_ansi!(self.lines_above)
+        } else {
+            let mut all = self.cold_lines_above.decompress_all_readonly();
+            all.extend(self.lines_above.iter().cloned());
+            dump_screen_with_ansi!(all)
+        };
         if !scrollback.is_empty() {
             scrollback.push('\n');
         }
@@ -3123,6 +3169,7 @@ impl Grid {
     fn clear_lines_above(&mut self) {
         self.invalidate_scroll_offset();
         self.lines_above = VecDeque::new();
+        self.cold_lines_above.clear();
         self.scrollback_display_rows = 0;
     }
 
@@ -3352,6 +3399,7 @@ impl Grid {
         }
         self.invalidate_scroll_offset();
         self.lines_above = VecDeque::new();
+        self.cold_lines_above.clear();
         self.lines_below = VecDeque::new();
         self.is_scrolled = false;
         self.viewport = VecDeque::from(vec![Row::with_capacity(self.width).canonical()]);
@@ -4415,19 +4463,95 @@ impl Grid {
             self.title = Some(popped_title);
         }
     }
+    pub fn total_lines_above_len(&self) -> usize {
+        self.cold_lines_above.row_count() + self.lines_above.len()
+    }
+
+    pub fn cold_scrollback_stats(&self) -> (usize, usize, usize) {
+        (
+            self.cold_lines_above.row_count(),
+            self.cold_lines_above.compressed_bytes(),
+            self.cold_lines_above.uncompressed_est_bytes(),
+        )
+    }
+
+    pub(crate) fn hydrate_cold_scrollback(&mut self) {
+        if self.cold_lines_above.is_empty() {
+            return;
+        }
+        let mut hydrated = self.cold_lines_above.drain_all();
+        hydrated.reserve(self.lines_above.len());
+        hydrated.extend(self.lines_above.drain(..));
+        self.lines_above = hydrated.into();
+    }
+
+    fn maybe_compress_cold_scrollback(&mut self) {
+        if self.is_scrolled
+            || !self.search_results.needle.is_empty()
+            || !self.kitty_grid.placements().is_empty()
+            || self.sixel_grid.has_images()
+        {
+            return;
+        }
+        while self.lines_above.len() >= HOT_SCROLLBACK_ROWS + COLD_CHUNK_ROWS {
+            let chunk: Vec<Row> = self.lines_above.drain(..COLD_CHUNK_ROWS).collect();
+            self.cold_lines_above.push_chunk(chunk);
+        }
+    }
+
     fn transfer_rows_to_lines_above(&mut self, count: usize) {
         self.invalidate_scroll_offset();
         self.kitty_settle_placements_below_the_viewport();
         let width = self.width;
-        let display_row_delta = transfer_rows_from_viewport_to_lines_above(
-            &mut self.viewport,
-            &mut self.lines_above,
-            &mut self.sixel_grid,
-            &mut self.kitty_grid,
-            &mut self.lines_discarded,
-            count,
-            width,
-        );
+        let scroll_buffer_size = *SCROLL_BUFFER_SIZE.get().unwrap();
+        let drained_lines = std::cmp::min(count, self.viewport.len());
+        let mut display_row_delta: isize = 0;
+        for next_line in self.viewport.drain(..drained_lines) {
+            let total_above = self.cold_lines_above.row_count() + self.lines_above.len();
+            let (evicted_row_width, evicted_from_cold) =
+                if !self.cold_lines_above.is_empty() && total_above >= scroll_buffer_size {
+                    let mut evicted_width = None;
+                    if let Some(mut line) = self.cold_lines_above.pop_front_row() {
+                        self.sixel_grid.offset_grid_top();
+                        self.kitty_grid.offset_grid_top();
+                        evicted_width = Some(line.width_cached());
+                        self.lines_discarded += 1;
+                    }
+                    let mut row = next_line;
+                    row.compress_trailing_blanks();
+                    if row.columns.capacity() > row.columns.len() {
+                        let mut exact = Vec::with_capacity(row.columns.len());
+                        exact.append(&mut row.columns);
+                        recycle_columns(std::mem::replace(&mut row.columns, exact));
+                    }
+                    self.lines_above.push_back(row);
+                    (evicted_width, true)
+                } else {
+                    (
+                        bounded_push(
+                            &mut self.lines_above,
+                            &mut self.sixel_grid,
+                            &mut self.kitty_grid,
+                            &mut self.lines_discarded,
+                            next_line,
+                        ),
+                        false,
+                    )
+                };
+            if let Some(evicted_row_width) = evicted_row_width {
+                let remaining = if evicted_from_cold
+                    && !self.cold_lines_above.oldest_evict_buf_mut().is_empty()
+                {
+                    self.cold_lines_above.oldest_evict_buf_mut()
+                } else {
+                    &mut self.lines_above
+                };
+                display_row_delta +=
+                    evicted_row_display_row_delta(remaining, evicted_row_width, width);
+            }
+            display_row_delta += 1;
+        }
+        self.maybe_compress_cold_scrollback();
         self.apply_scrollback_display_row_delta(display_row_delta);
         self.kitty_reanchor_all_from_pixels();
     }
@@ -4499,6 +4623,7 @@ impl Grid {
         if !self.kitty_host_support.protocol_is_enabled() {
             return None;
         }
+        self.hydrate_cold_scrollback();
         self.kitty_grid.note_command_handled();
         let parsed = self.kitty_parser.parse(raw)?;
         let (result, was_query) = match parsed {
@@ -5044,19 +5169,33 @@ impl Grid {
             .alternate_screen_state
             .as_ref()
             .map(|state| &state.lines_above);
+        let cold_aside_rows = self
+            .alternate_screen_state
+            .as_ref()
+            .map(|state| state.cold_lines_above.row_count())
+            .unwrap_or(0);
+        let cold_aside_bytes = self
+            .alternate_screen_state
+            .as_ref()
+            .map(|state| state.cold_lines_above.compressed_bytes())
+            .unwrap_or(0);
         let history = self
             .lines_above
             .iter()
             .chain(self.lines_below.iter())
             .chain(history_held_aside.into_iter().flatten());
-        let (scrollback_lines, scrollback_cells) = history
+        let (hot_scrollback_lines, scrollback_cells) = history
             .fold((0usize, 0usize), |(lines, cells), row| {
                 (lines + 1, cells + row.columns.len())
             });
+        let scrollback_lines =
+            hot_scrollback_lines + self.cold_lines_above.row_count() + cold_aside_rows;
         // Rows store only their non-blank cells; styles and grapheme clusters
-        // are shared and not counted.
-        let scrollback_bytes_estimate = scrollback_lines * std::mem::size_of::<Row>()
-            + scrollback_cells * std::mem::size_of::<TerminalCharacter>();
+        // are shared and not counted. Cold chunks count their compressed bytes.
+        let scrollback_bytes_estimate = hot_scrollback_lines * std::mem::size_of::<Row>()
+            + scrollback_cells * std::mem::size_of::<TerminalCharacter>()
+            + self.cold_lines_above.compressed_bytes()
+            + cold_aside_bytes;
         let scrollback_limit = SCROLL_BUFFER_SIZE
             .get()
             .copied()
@@ -5175,7 +5314,19 @@ impl Grid {
             viewport.push(row_text(row));
         }
         let mut contents = if get_full_scrollback {
-            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
+            let need_cold = !self.cold_lines_above.is_empty()
+                && max_scrollback_lines
+                    .map_or(true, |max| max == 0 || max > self.lines_above.len());
+            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(if need_cold {
+                self.total_lines_above_len()
+            } else {
+                self.lines_above.len()
+            });
+            if need_cold {
+                for row in &self.cold_lines_above.decompress_all_readonly() {
+                    lines_above_viewport.push(row_text(&row.with_trailing_blanks()));
+                }
+            }
             for row in &self.lines_above {
                 lines_above_viewport.push(row_text(&row.with_trailing_blanks()));
             }
@@ -5244,7 +5395,19 @@ impl Grid {
         }
 
         let mut contents = if get_full_scrollback {
-            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
+            let need_cold = !self.cold_lines_above.is_empty()
+                && max_scrollback_lines
+                    .map_or(true, |max| max == 0 || max > self.lines_above.len());
+            let mut lines_above_viewport: Vec<String> = Vec::with_capacity(if need_cold {
+                self.total_lines_above_len()
+            } else {
+                self.lines_above.len()
+            });
+            if need_cold {
+                for row in &self.cold_lines_above.decompress_all_readonly() {
+                    lines_above_viewport.push(extract_row_with_ansi(&row.with_trailing_blanks()));
+                }
+            }
             for row in &self.lines_above {
                 lines_above_viewport.push(extract_row_with_ansi(&row.with_trailing_blanks()));
             }
@@ -6173,6 +6336,7 @@ impl Handler for Grid {
                                 self.kitty_grid.clear_all_placements();
                                 alternate_screen_state.apply_contents_to(
                                     &mut self.lines_above,
+                                    &mut self.cold_lines_above,
                                     &mut self.viewport,
                                     &mut self.cursor,
                                     &mut self.sixel_grid,
@@ -6297,9 +6461,14 @@ impl Handler for Grid {
                                 &mut self.kitty_grid,
                                 KittyGrid::new(self.character_cell_size.clone(), kitty_image_store),
                             );
+                            let current_cold_lines_above = std::mem::replace(
+                                &mut self.cold_lines_above,
+                                ColdScrollback::new(),
+                            );
                             self.invalidate_scroll_offset();
                             self.alternate_screen_state = Some(AlternateScreenState::new(
                                 current_lines_above,
+                                current_cold_lines_above,
                                 current_viewport,
                                 current_cursor,
                                 alternate_sixelgrid,
@@ -6839,6 +7008,7 @@ impl Handler for Grid {
 #[derive(Clone)]
 pub struct AlternateScreenState {
     lines_above: VecDeque<Row>,
+    cold_lines_above: ColdScrollback,
     viewport: VecDeque<Row>,
     cursor: Cursor,
     sixel_grid: SixelGrid,
@@ -6848,6 +7018,7 @@ pub struct AlternateScreenState {
 impl AlternateScreenState {
     pub fn new(
         lines_above: VecDeque<Row>,
+        cold_lines_above: ColdScrollback,
         viewport: VecDeque<Row>,
         cursor: Cursor,
         sixel_grid: SixelGrid,
@@ -6856,6 +7027,7 @@ impl AlternateScreenState {
     ) -> Self {
         AlternateScreenState {
             lines_above,
+            cold_lines_above,
             viewport,
             cursor,
             sixel_grid,
@@ -6866,6 +7038,7 @@ impl AlternateScreenState {
     pub fn apply_contents_to(
         &mut self,
         lines_above: &mut VecDeque<Row>,
+        cold_lines_above: &mut ColdScrollback,
         viewport: &mut VecDeque<Row>,
         cursor: &mut Cursor,
         sixel_grid: &mut SixelGrid,
@@ -6873,6 +7046,7 @@ impl AlternateScreenState {
         supports_kitty_keyboard_protocol: &mut bool,
     ) {
         std::mem::swap(&mut self.lines_above, lines_above);
+        std::mem::swap(&mut self.cold_lines_above, cold_lines_above);
         std::mem::swap(&mut self.viewport, viewport);
         std::mem::swap(&mut self.cursor, cursor);
         std::mem::swap(&mut self.sixel_grid, sixel_grid);
@@ -6980,6 +7154,91 @@ enum Osc133MarkerKind {
 struct Osc133Marker {
     column: usize,
     kind: Osc133MarkerKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Osc133MarkerSnapshot {
+    pub column: usize,
+    pub kind_tag: u8,
+    pub exit_code: Option<i32>,
+}
+
+pub(crate) struct RowColdSnapshotMeta {
+    pub trailing_blanks: u32,
+    pub bg_color: Option<AnsiCode>,
+    pub is_canonical: bool,
+    pub may_have_groups: bool,
+    pub only_single_width: bool,
+    pub link_scan_pending: bool,
+    pub osc133_markers: Vec<Osc133MarkerSnapshot>,
+}
+
+impl Row {
+    pub(crate) fn cold_snapshot_meta(&self) -> RowColdSnapshotMeta {
+        let osc133_markers = self
+            .osc133_markers
+            .iter()
+            .map(|m| {
+                let (kind_tag, exit_code) = match m.kind {
+                    Osc133MarkerKind::Prompt => (0, None),
+                    Osc133MarkerKind::Input => (1, None),
+                    Osc133MarkerKind::Output => (2, None),
+                    Osc133MarkerKind::End(code) => (3, code),
+                };
+                Osc133MarkerSnapshot {
+                    column: m.column,
+                    kind_tag,
+                    exit_code,
+                }
+            })
+            .collect();
+        RowColdSnapshotMeta {
+            trailing_blanks: self.trailing_blanks,
+            bg_color: self.bg_color,
+            is_canonical: self.is_canonical,
+            may_have_groups: self.may_have_groups,
+            only_single_width: self.only_single_width,
+            link_scan_pending: self.link_scan_pending,
+            osc133_markers,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_cold_snapshot(
+        columns: Vec<TerminalCharacter>,
+        trailing_blanks: u32,
+        bg_color: Option<AnsiCode>,
+        is_canonical: bool,
+        may_have_groups: bool,
+        only_single_width: bool,
+        link_scan_pending: bool,
+        osc133_markers_snap: Vec<Osc133MarkerSnapshot>,
+    ) -> Self {
+        let mut osc133_markers = Osc133Markers::default();
+        for m in osc133_markers_snap {
+            let kind = match m.kind_tag {
+                0 => Osc133MarkerKind::Prompt,
+                1 => Osc133MarkerKind::Input,
+                2 => Osc133MarkerKind::Output,
+                _ => Osc133MarkerKind::End(m.exit_code),
+            };
+            osc133_markers.push(Osc133Marker {
+                column: m.column,
+                kind,
+            });
+        }
+        Row {
+            columns,
+            osc133_markers,
+            width: None,
+            trailing_blanks,
+            bg_color,
+            is_canonical,
+            may_have_groups,
+            only_single_width,
+            link_scan_pending,
+        }
+    }
 }
 
 impl Debug for Row {
