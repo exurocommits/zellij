@@ -188,6 +188,64 @@ static DEFAULT_SERIALIZATION_INTERVAL: u64 = 60000;
 const SESSION_SUGGESTIONS_EXIT_WAIT: Duration = Duration::from_secs(3);
 pub const RENDER_QUIET_PERIOD: Duration = Duration::from_millis(4);
 pub const RENDER_MAX_DELAY: Duration = Duration::from_millis(10);
+const MAX_CONFIGURABLE_RENDER_DELAY_MS: u64 = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RenderPacing {
+    quiet_period: Duration,
+    max_delay: Duration,
+    min_frame_interval: Duration,
+}
+
+impl Default for RenderPacing {
+    fn default() -> Self {
+        Self {
+            quiet_period: RENDER_QUIET_PERIOD,
+            max_delay: RENDER_MAX_DELAY,
+            min_frame_interval: Duration::ZERO,
+        }
+    }
+}
+
+impl RenderPacing {
+    fn from_env() -> Self {
+        let max_delay_env = std::env::var("ZELLIJ_RENDER_MAX_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let quiet_env = std::env::var("ZELLIJ_RENDER_QUIET_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let min_interval_env = std::env::var("ZELLIJ_RENDER_MIN_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        Self::from_options(max_delay_env, quiet_env, min_interval_env)
+    }
+
+    fn from_options(
+        max_delay_ms: Option<u64>,
+        quiet_ms: Option<u64>,
+        min_interval_ms: Option<u64>,
+    ) -> Self {
+        let max_ms = max_delay_ms
+            .map(|ms| ms.clamp(4, MAX_CONFIGURABLE_RENDER_DELAY_MS))
+            .unwrap_or(RENDER_MAX_DELAY.as_millis() as u64);
+        let quiet_ms = quiet_ms
+            .map(|ms| ms.clamp(1, max_ms))
+            .unwrap_or((RENDER_QUIET_PERIOD.as_millis() as u64).min(max_ms));
+        let min_ms = match min_interval_ms {
+            Some(ms) => ms.min(MAX_CONFIGURABLE_RENDER_DELAY_MS),
+            None if max_delay_ms.is_some_and(|ms| ms > RENDER_MAX_DELAY.as_millis() as u64) => {
+                max_ms
+            },
+            None => 0,
+        };
+        Self {
+            quiet_period: Duration::from_millis(quiet_ms),
+            max_delay: Duration::from_millis(max_ms),
+            min_frame_interval: Duration::from_millis(min_ms),
+        }
+    }
+}
 
 static IMMEDIATE_RENDER_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -203,12 +261,15 @@ struct PendingRender {
 }
 
 impl PendingRender {
-    fn due(&self) -> Instant {
-        let due =
-            (self.last_request + RENDER_QUIET_PERIOD).min(self.first_request + RENDER_MAX_DELAY);
-        match self.immediate_at {
-            Some(immediate_at) => due.min(immediate_at),
-            None => due,
+    fn due(&self, pacing: RenderPacing, last_render: Option<Instant>) -> Instant {
+        if let Some(immediate_at) = self.immediate_at {
+            return immediate_at;
+        }
+        let coalesced =
+            (self.last_request + pacing.quiet_period).min(self.first_request + pacing.max_delay);
+        match (last_render, pacing.min_frame_interval.is_zero()) {
+            (Some(prev), false) => coalesced.max(prev + pacing.min_frame_interval),
+            _ => coalesced,
         }
     }
 }
@@ -217,10 +278,19 @@ impl PendingRender {
 struct RenderSchedule {
     pending: Option<PendingRender>,
     deferred_at: Option<Instant>,
+    last_render: Option<Instant>,
+    pacing: RenderPacing,
     exiting: bool,
 }
 
 impl RenderSchedule {
+    fn with_pacing(pacing: RenderPacing) -> Self {
+        Self {
+            pacing,
+            ..Self::default()
+        }
+    }
+
     fn request(&mut self, now: Instant) -> bool {
         match self.pending.as_mut() {
             Some(pending) => {
@@ -266,7 +336,9 @@ impl RenderSchedule {
         if self.exiting {
             return RenderStep::Exit;
         }
-        let normal_due = self.pending.map(|pending| pending.due());
+        let normal_due = self
+            .pending
+            .map(|pending| pending.due(self.pacing, self.last_render));
         let next_due = normal_due.into_iter().chain(self.deferred_at).min();
         match next_due {
             None => RenderStep::Idle,
@@ -278,6 +350,7 @@ impl RenderSchedule {
                 if self.deferred_at.is_some_and(|due| due <= now) {
                     self.deferred_at = None;
                 }
+                self.last_render = Some(now);
                 RenderStep::Render
             },
         }
@@ -296,7 +369,7 @@ type SharedRenderSchedule = Arc<(Mutex<RenderSchedule>, std::sync::Condvar)>;
 
 fn spawn_render_scheduler(senders: crate::thread_bus::ThreadSenders) -> SharedRenderSchedule {
     let schedule: SharedRenderSchedule = Arc::new((
-        Mutex::new(RenderSchedule::default()),
+        Mutex::new(RenderSchedule::with_pacing(RenderPacing::from_env())),
         std::sync::Condvar::new(),
     ));
     let _ = thread::Builder::new().name("repaint".to_string()).spawn({
@@ -1707,6 +1780,68 @@ mod render_schedule_tests {
             schedule.step(later + RENDER_QUIET_PERIOD),
             RenderStep::Render
         );
+    }
+
+    #[test]
+    fn wan_pacing_coalesces_spinner_ticks_to_min_frame_interval() {
+        let start = Instant::now();
+        let pacing = RenderPacing::from_options(Some(50), None, None);
+        assert_eq!(pacing.min_frame_interval, Duration::from_millis(50));
+        let mut schedule = RenderSchedule::with_pacing(pacing);
+
+        // Simulate a 60fps spinner (every 16ms) with the repaint thread waking at WaitFor deadlines.
+        let mut renders = 0usize;
+        let mut next_tick = start;
+        let end = start + Duration::from_millis(1000);
+        let mut now = start;
+        while now < end {
+            if now >= next_tick {
+                schedule.request(now);
+                next_tick += Duration::from_millis(16);
+            }
+            match schedule.step(now) {
+                RenderStep::Render => renders += 1,
+                RenderStep::WaitFor(d) => now = (now + d).min(next_tick),
+                RenderStep::Idle => now = next_tick,
+                RenderStep::Exit => break,
+            }
+        }
+        // At 50ms min_frame_interval over 1000ms, ~20 frames fire (vs ~60 unthrottled).
+        assert!(renders <= 21, "expected <=21 paced renders, got {renders}");
+        assert!(renders >= 18, "expected >=18 paced renders, got {renders}");
+    }
+
+    #[test]
+    fn immediate_typed_input_bypasses_wan_min_frame_interval() {
+        let start = Instant::now();
+        let pacing = RenderPacing::from_options(Some(50), None, None);
+        let mut schedule = RenderSchedule::with_pacing(pacing);
+
+        schedule.request_now(start);
+        assert_eq!(schedule.step(start), RenderStep::Render);
+
+        // 5ms later, a background spinner is held until +50ms...
+        let soon = start + Duration::from_millis(5);
+        schedule.request(soon);
+        assert_eq!(
+            schedule.step(soon),
+            RenderStep::WaitFor(Duration::from_millis(45))
+        );
+
+        // ...but typed input (request_now) renders immediately with 0ms added delay.
+        schedule.request_now(soon);
+        assert_eq!(schedule.step(soon), RenderStep::Render);
+    }
+
+    #[test]
+    fn pacing_options_clamp_bounds_and_preserve_default() {
+        let def = RenderPacing::from_options(None, None, None);
+        assert_eq!(def, RenderPacing::default());
+
+        let clamped = RenderPacing::from_options(Some(9999), Some(500), Some(999));
+        assert_eq!(clamped.max_delay, Duration::from_millis(250));
+        assert_eq!(clamped.quiet_period, Duration::from_millis(250));
+        assert_eq!(clamped.min_frame_interval, Duration::from_millis(250));
     }
 }
 
